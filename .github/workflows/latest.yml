@@ -1,0 +1,71 @@
+name: 发布最新版
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '*.apk'
+      - '!latest.apk'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: 选出最新安装包
+        id: pick
+        run: |
+          set -e
+          best=""; best_t=-1
+          while IFS= read -r f; do
+            [ -z "$f" ] && continue
+            t=$(git log -1 --format=%ct -- "$f" 2>/dev/null || echo 0)
+            t=${t:-0}
+            if [ "$t" -ge "$best_t" ]; then best_t=$t; best="$f"; fi
+          done < <(find . -maxdepth 1 -type f -name "*.apk" ! -name latest.apk | sort)
+          if [ -z "$best" ]; then echo "未发现安装包"; exit 0; fi
+          echo "file=$best" >> "$GITHUB_OUTPUT"
+          echo "version=${best#./}" >> "$GITHUB_OUTPUT"
+          echo "选中：$best"
+
+      - name: 更新最新版 Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SRC: ${{ steps.pick.outputs.file }}
+          VER: ${{ steps.pick.outputs.version }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -e
+          gh release delete latest --yes --cleanup-tag || true
+          mkdir -p /tmp/rel && cp "$SRC" /tmp/rel/latest.apk
+          sha=$(sha256sum "$SRC" | cut -d' ' -f1)
+          size=$(stat -c%s "$SRC")
+          printf '包名：%s\n大小：%s 字节\nSHA-256：%s\n永久直链：https://github.com/%s/releases/latest/download/latest.apk\nPages 短链：https://rdtscx.github.io/gz/latest.apk\n' \
+            "$VER" "$size" "$sha" "$REPO" > /tmp/notes.md
+          gh release create latest /tmp/rel/latest.apk \
+            --title "最新版本 · ${VER%.apk}" \
+            --notes-file /tmp/notes.md
+
+      - name: 同步 Pages 短链
+        env:
+          SRC: ${{ steps.pick.outputs.file }}
+          VER: ${{ steps.pick.outputs.version }}
+        run: |
+          set -e
+          cp "$SRC" latest.apk
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add latest.apk
+          if git diff --cached --quiet; then
+            echo "无变化"
+          else
+            git commit -m "sync: latest.apk ← ${VER} [skip ci]"
+            git push
+          fi
